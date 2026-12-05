@@ -8,10 +8,10 @@ from dataclasses import dataclass
 
 import ahocorasick_rs
 
-from aegisvoice.canonicalizer import CanonicalizedText, canonicalize_text, clean_surface
+from aegisvoice.canonicalizer import CanonicalizedText, canonicalize_from_surface, clean_surface
 from aegisvoice.fsm_verifier import FSMVerifier
 from aegisvoice.numeric_verifier import NumericVerifier
-from aegisvoice.pii_scanner import redact_text, scan_pii
+from aegisvoice.pii_scanner import redact_with_findings
 from aegisvoice.schemas import (
     CallAuditRequest,
     CallTurn,
@@ -71,9 +71,9 @@ class Tier1Engine:
         redacted_turns: list[CallTurn] = []
         agent_entries: list[tuple[CallTurn, CanonicalizedText]] = []
 
-        # 1. Canonicalize & scan/redact PII on every turn (zero raw PII leaves this step).
+        # 1. Single-pass PII scan/redaction + surface canonicalization per turn.
         for turn in request.turns:
-            turn_pii = scan_pii(
+            safe_text, turn_pii, surface = redact_with_findings(
                 turn.text,
                 turn_id=turn.turn_id,
                 speaker=turn.speaker,
@@ -81,8 +81,9 @@ class Tier1Engine:
             )
             pii_findings.extend(turn_pii)
 
-            safe_text = redact_text(turn.text, pii_rules=self._policy.pii_rules)
-            redacted_turn = CallTurn(
+            if not safe_text.strip():
+                safe_text = "[EMPTY_AFTER_SANITIZATION]"
+            redacted_turn = CallTurn.model_construct(
                 turn_id=turn.turn_id,
                 speaker=turn.speaker,
                 text=safe_text,
@@ -117,7 +118,7 @@ class Tier1Engine:
                                 )
                             )
 
-                canon = canonicalize_text(turn.text)
+                canon = canonicalize_from_surface(turn.text, surface)
                 agent_entries.append((turn, canon))
 
         # 2. Aho-Corasick O(n) forbidden phrase scan on individual agent turns.

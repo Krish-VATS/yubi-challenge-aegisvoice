@@ -10,19 +10,15 @@ dependencies = [
     { name = "ahocorasick-rs" },
     { name = "fastapi" },
     { name = "httpx" },
+    { name = "hypothesis" },
     { name = "numpy" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
     { name = "pyyaml" },
     { name = "scikit-learn" },
     { name = "uvicorn" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "hypothesis" },
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
 ]
 
 [package.metadata]
@@ -30,19 +26,15 @@ requires-dist = [
     { name = "ahocorasick-rs", specifier = "==1.0.4" },
     { name = "fastapi", specifier = "==0.165.1" },
     { name = "httpx", specifier = "==0.29.0" },
+    { name = "hypothesis", specifier = "==6.170.28" },
     { name = "numpy", specifier = "==2.5.5" },
     { name = "pydantic", specifier = "==2.14.4" },
     { name = "pydantic-settings", specifier = "==2.16.4" },
+    { name = "pytest", specifier = "==9.2.0" },
+    { name = "pytest-asyncio", specifier = "==1.5.0" },
     { name = "pyyaml", specifier = "==6.0.4" },
     { name = "scikit-learn", specifier = "==1.9.1" },
     { name = "uvicorn", specifier = "==0.55.0" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "hypothesis", specifier = "==6.170.28" },
-    { name = "pytest", specifier = "==9.2.0" },
-    { name = "pytest-asyncio", specifier = "==1.5.0" },
 ]
 
 [[package]]

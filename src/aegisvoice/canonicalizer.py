@@ -133,6 +133,8 @@ class CanonicalizedText:
 
 def clean_surface(text: str) -> str:
     """Apply NFKC, strip Cf/control chars, and map homoglyphs to ASCII."""
+    if text.isascii() and text.isprintable():
+        return text
     nfkc = unicodedata.normalize("NFKC", text)
     filtered_chars: list[str] = []
     for ch in nfkc:
@@ -250,4 +252,17 @@ def canonicalize_text(text: str) -> CanonicalizedText:
         canonical_case_preserved=collapsed,
         digit_normalized=" ".join(digit_normalized.split()).lower(),
         digit_runs=digit_runs,
+    )
+
+
+def canonicalize_from_surface(original: str, surface: str) -> CanonicalizedText:
+    """Fast-path canonicalizer when clean_surface was already computed by PII scanner."""
+    collapsed = " ".join(surface.split())
+    return CanonicalizedText(
+        original=original,
+        surface_clean=surface,
+        canonical=collapsed.lower(),
+        canonical_case_preserved=collapsed,
+        digit_normalized="",
+        digit_runs=(),
     )

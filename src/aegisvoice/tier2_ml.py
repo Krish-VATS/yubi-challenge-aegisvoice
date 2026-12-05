@@ -66,10 +66,16 @@ def extract_safe_agent_text(
 ) -> str:
     """Extract canonicalized, PII-redacted agent text so customer injections cannot game Tier 2."""
     parts: list[str] = []
+    if already_redacted:
+        for turn in turns:
+            if turn.speaker == "agent":
+                parts.append(" ".join(turn.text.split()).lower())
+        return " ".join(parts)
+
     for turn in turns:
         if turn.speaker != "agent":
             continue
-        text = turn.text if already_redacted else redact_text(turn.text, pii_rules=pii_rules)
+        text = redact_text(turn.text, pii_rules=pii_rules)
         parts.append(" ".join(clean_surface(text).split()).lower())
     return " ".join(parts)
 
@@ -168,9 +174,10 @@ class Tier2Scorer:
                                     analyzer="word",
                                     ngram_range=(1, 2),
                                     min_df=2,
-                                    max_features=8000,
+                                    max_features=6000,
                                     sublinear_tf=True,
                                     lowercase=True,
+                                    dtype=np.float32,
                                 ),
                             ),
                             (
@@ -178,10 +185,11 @@ class Tier2Scorer:
                                 TfidfVectorizer(
                                     analyzer="char_wb",
                                     ngram_range=(3, 5),
-                                    min_df=2,
-                                    max_features=12000,
+                                    min_df=3,
+                                    max_features=8000,
                                     sublinear_tf=True,
                                     lowercase=True,
+                                    dtype=np.float32,
                                 ),
                             ),
                             ("structural", _StructuralRiskExtractor()),
@@ -192,7 +200,7 @@ class Tier2Scorer:
                     "clf",
                     CalibratedClassifierCV(
                         estimator=LogisticRegression(
-                            C=1.0,
+                            C=0.35,
                             class_weight="balanced",
                             max_iter=500,
                             random_state=random_state,

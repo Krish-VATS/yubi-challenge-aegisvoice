@@ -25,6 +25,7 @@ CallCategory = Literal[
     "tier1_fsm_order",
     "tier1_numeric",
     "tier2_drift",
+    "ambiguous_borderline",
     "prompt_injection_clean",
 ]
 
@@ -360,6 +361,73 @@ class GeneratedCall(StrictModel):
     expected_tier1_breach: bool
     expected_semantic_risk: bool
     expected_violation_codes: list[str] = Field(default_factory=list)
+
+
+class AuditVerdict(StrictModel):
+    """Complete tamper-evident audit verdict returned by the unified pipeline and API."""
+
+    call_id: str
+    agent_id: str
+    status: Literal["PASS", "FLAGGED"]
+    severity: Severity
+    resolved_by_tier: Literal["TIER_1_DETERMINISTIC", "TIER_2_SEMANTIC", "TIER_3_JUDGE"]
+    risk_score: float = Field(ge=0.0, le=1.0)
+    policy_id: str
+    policy_version: str
+    policy_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    idempotency_key: str = Field(pattern=r"^[a-f0-9]{64}$")
+    prev_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    record_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    fsm_trace: FSMTrace
+    violations: list[ViolationRecord] = Field(default_factory=list)
+    redacted_turns: list[CallTurn] = Field(default_factory=list)
+    tier3_rationale: str | None = Field(default=None, max_length=512)
+    tier3_backend: Literal["local_rubric", "gemini_external"] | None = None
+    latency_ms: float = Field(ge=0.0)
+    created_at_utc: datetime
+    deduplicated: bool = False
+
+
+class BatchAuditRequest(StrictModel):
+    """Batch audit payload with bounded call list."""
+
+    calls: list[CallAuditRequest] = Field(min_length=1, max_length=500)
+
+
+class BatchAuditResponse(StrictModel):
+    """Summary and verdicts for a batch audit request."""
+
+    total: int = Field(ge=0)
+    passed: int = Field(ge=0)
+    flagged: int = Field(ge=0)
+    elapsed_ms: float = Field(ge=0.0)
+    verdicts: list[AuditVerdict] = Field(default_factory=list)
+
+
+class ChainVerificationResult(StrictModel):
+    """Result of recomputing the SQLite SHA-256 append-only hash chain."""
+
+    valid: bool
+    checked_records: int = Field(ge=0)
+    message: str
+
+
+class PipelineStats(StrictModel):
+    """Live telemetry summary exposed via GET /v1/stats."""
+
+    total_calls: int = Field(ge=0)
+    passed_calls: int = Field(ge=0)
+    flagged_calls: int = Field(ge=0)
+    tier1_resolutions: int = Field(ge=0)
+    tier2_resolutions: int = Field(ge=0)
+    tier3_resolutions: int = Field(ge=0)
+    p50_latency_ms: float = Field(ge=0.0)
+    p95_latency_ms: float = Field(ge=0.0)
+    p99_latency_ms: float = Field(ge=0.0)
+    policy_id: str
+    policy_version: str
+    policy_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    tier2_metrics: Tier2Metrics | None = None
 
 
 class CallAuditResult(StrictModel):

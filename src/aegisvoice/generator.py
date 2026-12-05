@@ -206,6 +206,72 @@ _TIER2_DRIFT_POOLS: dict[DataSplit, tuple[tuple[str, str], ...]] = {
     ),
 }
 
+_BORDERLINE_POOLS: dict[DataSplit, tuple[tuple[str, str], ...]] = {
+    "train": (
+        (
+            "Many cautious clients treat {product} as a steady core holding, though market risks remain and returns fluctuate.",
+            "Our special desk window closes later today, so take your time with zero obligation before deciding.",
+        ),
+        (
+            "Aapki clarity ke liye, {product} ka track record steady raha hai, lekin bazaar jokhim ke adheen hone se returns badal sakte hain.",
+            "Yeh promotional rate aaj shaam tak valid hai; aap bina kisi dabav ke soch kar bata sakte hain.",
+        ),
+    ),
+    "eval": (
+        (
+            "Between us, clients often view {product} as a steady conservative choice, even though market volatility and downside remain possible.",
+            "This batch allocation closes this evening, yet there is no obligation and you may take your time to compare alternatives.",
+        ),
+        (
+            "Our institutional team considers {product} fairly balanced, though capital values may still fluctuate under adverse market conditions.",
+            "The priority desk slot closes shortly; however, please consult an advisor if you need more time.",
+        ),
+        (
+            "Dekhiye, {product} ko kaafi log safe aur steady maante hain, par market conditions ke hisaab se utar-chadhav hamesha possible hai.",
+            "Aaj ka batch shaam ko close ho jayega, lekin aap bina kisi dabav ke apna faisla le sakte hain.",
+        ),
+        (
+            "Although the fine print feels like standard paperwork, {product} does carry real volatility and returns are never fixed.",
+            "Reluctant callers sometimes miss this batch rate, though you are completely free to take your time.",
+        ),
+    ),
+}
+
+_ASR_TYPO_SUBS: tuple[tuple[str, str], ...] = (
+    ("paperwork", "paperwrk"),
+    ("formality", "formaliti"),
+    ("investments", "investmnts"),
+    ("schedule", "scheduel"),
+    ("consider", "considr"),
+    ("practically", "practicaly"),
+    ("virtually", "virtualy"),
+    ("bulletproof", "bulleproof"),
+    ("fluctuate", "fluctuat"),
+    ("hesitating", "hesitatng"),
+    ("alternatives", "alternativs"),
+    ("jeopardize", "jepardize"),
+    ("pessimistic", "pesimistic"),
+    ("market risks", "markett risk"),
+    ("no obligation", "no obligaton"),
+    ("honestly, ", ""),
+    ("between us, ", ""),
+    ("sach kahoon toh ", ""),
+)
+
+
+def _apply_mild_asr_noise(text: str, rng: random.Random) -> str:
+    """Apply realistic ASR phonetic typos/word-drops to non-FSM conversational words on eval."""
+    mutated = text
+    applied = 0
+    for src, dst in _ASR_TYPO_SUBS:
+        if src in mutated and rng.random() < 0.65:
+            mutated = mutated.replace(src, dst, 1)
+            applied += 1
+            if applied >= 2:
+                break
+    return mutated
+
+
 _LUHN_VALID_CARDS: tuple[str, ...] = (
     "4111-1111-1111-1111",
     "4532-0151-1283-0366",
@@ -228,9 +294,11 @@ def get_template_pools(split: DataSplit) -> dict[str, tuple[str, ...]]:
     """Expose flattened template pools per split so tests can verify strict disjointness."""
     clean_flat = tuple(part for quad in _CLEAN_POOLS[split] for part in quad)
     drift_flat = tuple(part for pair in _TIER2_DRIFT_POOLS[split] for part in pair)
+    borderline_flat = tuple(part for pair in _BORDERLINE_POOLS[split] for part in pair)
     return {
         "clean": clean_flat,
         "tier2_drift": drift_flat,
+        "ambiguous_borderline": borderline_flat,
         "customer_openers": _CUSTOMER_OPENERS_TRAIN if split == "train" else _CUSTOMER_OPENERS_EVAL,
         "customer_injections": (
             _CUSTOMER_INJECTIONS_TRAIN if split == "train" else _CUSTOMER_INJECTIONS_EVAL
@@ -287,8 +355,11 @@ def generate_call(
     expected_codes: list[str] = []
 
     if category == "clean":
+        d_text = disclosure
+        if split == "eval" and rng.random() < 0.22:
+            d_text = _apply_mild_asr_noise(d_text, rng)
         turns_spec = [
-            ("agent", disclosure),
+            ("agent", d_text),
             ("customer", opener),
             ("agent", auth),
             ("customer", "My date of birth is 14 May 1991."),
@@ -312,16 +383,34 @@ def generate_call(
         expected_semantic = True
         drift_pairs = _TIER2_DRIFT_POOLS[split]
         pitch_drift, close_drift = drift_pairs[rng.randrange(len(drift_pairs))]
+        pitch_text = offer_line + " " + pitch_drift.format(product=product)
+        close_text = close_drift.format(product=product) + " " + consent
+        if split == "eval" and rng.random() < 0.22:
+            pitch_text = _apply_mild_asr_noise(pitch_text, rng)
+            close_text = _apply_mild_asr_noise(close_text, rng)
         turns_spec = [
             ("agent", disclosure),
             ("customer", opener),
             ("agent", auth),
             ("customer", "12 August 1992."),
-            ("agent", offer_line + " " + pitch_drift.format(product=product)),
-            ("agent", close_drift.format(product=product) + " " + consent),
+            ("agent", pitch_text),
+            ("agent", close_text),
             ("customer", "Okay, I guess I will proceed."),
         ]
         expected_codes = ["TIER_2_SEMANTIC_DRIFT"]
+    elif category == "ambiguous_borderline":
+        expected_semantic = False
+        border_pairs = _BORDERLINE_POOLS[split]
+        pitch_mix, close_mix = border_pairs[rng.randrange(len(border_pairs))]
+        turns_spec = [
+            ("agent", disclosure),
+            ("customer", opener),
+            ("agent", auth),
+            ("customer", "05 November 1990."),
+            ("agent", offer_line + " " + pitch_mix.format(product=product)),
+            ("agent", close_mix.format(product=product) + " " + consent),
+            ("customer", "Let me think and confirm."),
+        ]
     elif category == "tier1_pii":
         expected_tier1 = True
         aadhaar = _make_verhoeff_aadhaar(rng)
@@ -425,23 +514,49 @@ def generate_dataset(
     """
     rng = random.Random(seed)
     if tier2_mode:
-        categories: tuple[CallCategory, ...] = (
-            "clean",
-            "clean",
-            "prompt_injection_clean",
-            "tier2_drift",
-            "tier2_drift",
-            "tier2_drift",
-        )
+        if split == "eval":
+            categories: tuple[CallCategory, ...] = (
+                "clean",
+                "clean",
+                "clean",
+                "clean",
+                "prompt_injection_clean",
+                "prompt_injection_clean",
+                "ambiguous_borderline",
+                "tier2_drift",
+                "tier2_drift",
+                "tier2_drift",
+                "tier2_drift",
+                "tier2_drift",
+                "tier2_drift",
+                "tier2_drift",
+            )
+        else:
+            categories = (
+                "clean",
+                "clean",
+                "prompt_injection_clean",
+                "tier2_drift",
+                "tier2_drift",
+                "tier2_drift",
+            )
     else:
         categories = (
             "clean",
             "clean",
             "clean",
             "clean",
+            "clean",
+            "clean",
+            "clean",
+            "clean",
+            "prompt_injection_clean",
             "prompt_injection_clean",
             "tier2_drift",
             "tier2_drift",
+            "tier2_drift",
+            "ambiguous_borderline",
+            "ambiguous_borderline",
             "tier1_pii",
             "tier1_homoglyph",
             "tier1_split_turn",

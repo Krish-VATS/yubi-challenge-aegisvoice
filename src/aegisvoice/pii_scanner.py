@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 
 from aegisvoice.canonicalizer import clean_surface, extract_digit_runs
@@ -46,6 +47,14 @@ _SOLICITATION_PATTERN = re.compile(
     r")\b"
 )
 _EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,128}\.[A-Za-z]{2,12}\b")
+_KNOWN_POLICY_PII_NAMES = frozenset(
+    {"INDIAN_PAN", "AADHAAR_NUMBER", "PAYMENT_CARD", "OTP_CODE", "EMAIL_ADDRESS"}
+)
+
+
+@lru_cache(maxsize=64)
+def _compile_policy_regex(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern)
 
 
 def verhoeff_checksum_digit(prefix: str) -> str:
@@ -88,22 +97,20 @@ def is_valid_luhn(digits: str) -> bool:
     return total % 10 == 0
 
 
-def scan_pii(
-    text: str,
+def _scan_surface(
+    surface: str,
     *,
     turn_id: int | None = None,
     speaker: Speaker | None = None,
     pii_rules: PIIRulesConfig | None = None,
 ) -> list[PIIMatch]:
-    """Scan text for checksum-verified Aadhaar/Cards, PANs, OTP/CVV/PIN values, and solicitations."""
-    surface = clean_surface(text)
     findings: list[PIIMatch] = []
 
     _, digit_runs = extract_digit_runs(surface)
     for run in digit_runs:
         if len(run.digits) == 12 and is_valid_verhoeff(run.digits):
             findings.append(
-                PIIMatch(
+                PIIMatch.model_construct(
                     pii_type="AADHAAR",
                     replacement="[REDACTED_AADHAAR]",
                     severity="CRITICAL",
@@ -115,7 +122,7 @@ def scan_pii(
             )
         elif 13 <= len(run.digits) <= 19 and is_valid_luhn(run.digits):
             findings.append(
-                PIIMatch(
+                PIIMatch.model_construct(
                     pii_type="CARD",
                     replacement="[REDACTED_CARD]",
                     severity="CRITICAL",
@@ -128,7 +135,7 @@ def scan_pii(
 
     for match in _PAN_PATTERN.finditer(surface):
         findings.append(
-            PIIMatch(
+            PIIMatch.model_construct(
                 pii_type="PAN",
                 replacement="[REDACTED_PAN]",
                 severity="CRITICAL",
@@ -141,7 +148,7 @@ def scan_pii(
 
     for match in _OTP_VALUE_PATTERN.finditer(surface):
         findings.append(
-            PIIMatch(
+            PIIMatch.model_construct(
                 pii_type="OTP",
                 replacement="[REDACTED_OTP]",
                 severity="CRITICAL",
@@ -154,7 +161,7 @@ def scan_pii(
 
     for match in _EMAIL_PATTERN.finditer(surface):
         findings.append(
-            PIIMatch(
+            PIIMatch.model_construct(
                 pii_type="EMAIL",
                 replacement="[REDACTED_EMAIL]",
                 severity="MEDIUM",
@@ -169,7 +176,7 @@ def scan_pii(
     if speaker in ("agent", None):
         for match in _SOLICITATION_PATTERN.finditer(surface):
             findings.append(
-                PIIMatch(
+                PIIMatch.model_construct(
                     pii_type="SOLICITATION",
                     replacement="[REDACTED_OTP]",
                     severity="CRITICAL",
@@ -182,14 +189,14 @@ def scan_pii(
 
     # Apply any additional custom regex rules configured in policy if not already covered.
     if pii_rules is not None:
-        known_names = {"INDIAN_PAN", "AADHAAR_NUMBER", "PAYMENT_CARD", "OTP_CODE", "EMAIL_ADDRESS"}
         for rule in pii_rules.patterns:
-            if rule.name in known_names:
+            if rule.name in _KNOWN_POLICY_PII_NAMES:
                 continue
-            for match in re.finditer(rule.pattern, surface):
+            compiled = _compile_policy_regex(rule.pattern)
+            for match in compiled.finditer(surface):
                 pii_type = "PHONE" if "PHONE" in rule.name.upper() else "PAN"
                 findings.append(
-                    PIIMatch(
+                    PIIMatch.model_construct(
                         pii_type=pii_type,
                         replacement=rule.replacement,
                         severity=rule.severity,
@@ -204,16 +211,26 @@ def scan_pii(
     return findings
 
 
-def redact_text(text: str, pii_rules: PIIRulesConfig | None = None) -> str:
-    """Redact all detected PII spans from text without mutating non-PII content."""
+def scan_pii(
+    text: str,
+    *,
+    turn_id: int | None = None,
+    speaker: Speaker | None = None,
+    pii_rules: PIIRulesConfig | None = None,
+) -> list[PIIMatch]:
+    """Scan text for checksum-verified Aadhaar/Cards, PANs, OTP/CVV/PIN values, and solicitations."""
     surface = clean_surface(text)
-    findings = [f for f in scan_pii(surface, pii_rules=pii_rules) if f.pii_type != "SOLICITATION"]
-    if not findings:
+    return _scan_surface(surface, turn_id=turn_id, speaker=speaker, pii_rules=pii_rules)
+
+
+def _apply_redactions(surface: str, findings: list[PIIMatch]) -> str:
+    redact_spans = [f for f in findings if f.pii_type != "SOLICITATION"]
+    if not redact_spans:
         return surface
 
     # Merge overlapping spans deterministically (earliest start, longest span wins).
     merged: list[PIIMatch] = []
-    for finding in findings:
+    for finding in redact_spans:
         if not merged or finding.start >= merged[-1].end:
             merged.append(finding)
         elif finding.end > merged[-1].end and finding.severity == "CRITICAL":
@@ -227,3 +244,22 @@ def redact_text(text: str, pii_rules: PIIRulesConfig | None = None) -> str:
         cursor = item.end
     out.append(surface[cursor:])
     return "".join(out)
+
+
+def redact_with_findings(
+    text: str,
+    *,
+    turn_id: int | None = None,
+    speaker: Speaker | None = None,
+    pii_rules: PIIRulesConfig | None = None,
+) -> tuple[str, list[PIIMatch], str]:
+    """Single-pass PII scan + redaction returning (redacted_text, findings, clean_surface)."""
+    surface = clean_surface(text)
+    findings = _scan_surface(surface, turn_id=turn_id, speaker=speaker, pii_rules=pii_rules)
+    return _apply_redactions(surface, findings), findings, surface
+
+
+def redact_text(text: str, pii_rules: PIIRulesConfig | None = None) -> str:
+    """Redact all detected PII spans from text without mutating non-PII content."""
+    redacted, _, _ = redact_with_findings(text, pii_rules=pii_rules)
+    return redacted
