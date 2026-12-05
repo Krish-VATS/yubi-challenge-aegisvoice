@@ -1,0 +1,36 @@
+[project]
+name = "aegisvoice"
+version = "0.1.0"
+description = "Enterprise AI Voice Agent Safety & Invariant Verification Engine"
+requires-python = "==3.12.*"
+dependencies = [
+    "fastapi==0.165.1",
+    "uvicorn==0.55.0",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.4",
+    "ahocorasick-rs==1.0.4",
+    "scikit-learn==1.9.1",
+    "numpy==2.5.5",
+    "pyyaml==6.0.4",
+    "httpx==0.29.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "hypothesis==6.170.28",
+]
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aegisvoice"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra"

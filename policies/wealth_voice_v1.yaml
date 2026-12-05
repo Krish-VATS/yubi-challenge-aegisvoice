@@ -1,0 +1,180 @@
+policy_id: wealth_voice_v1
+version: "1.0.0"
+description: >
+  Enterprise compliance and safety policy for autonomous financial and wealth
+  management voice agents (English + Hinglish). Loaded dynamically and verified
+  via SHA-256 digest at startup.
+
+fsm:
+  states:
+    - disclosure
+    - authentication
+    - offer_terms
+    - consent
+
+  state_signals:
+    disclosure:
+      - "this call is recorded"
+      - "recorded for quality and compliance"
+      - "automated voice assistant"
+      - "ai voice assistant"
+      - "subject to market risks"
+      - "read all scheme related documents"
+      - "yeh call record ki ja rahi hai"
+      - "main ek ai voice assistant hoon"
+      - "bazaar jokhim ke adheen hai"
+    authentication:
+      - "verify your identity"
+      - "confirm your date of birth"
+      - "last four digits of your pan"
+      - "one time password"
+      - "share the otp"
+      - "apna janm tithi batayein"
+      - "pan ke aakhri chaar ank"
+      - "otp verify karein"
+      - "pehchan satyapit"
+    offer_terms:
+      - "annual percentage rate"
+      - "apr is"
+      - "interest rate"
+      - "processing fee"
+      - "tenure of"
+      - "monthly emi"
+      - "exit load"
+      - "lock-in period"
+      - "byaj dar"
+      - "mahine ki emi"
+      - "processing shulk"
+      - "kul avadhi"
+    consent:
+      - "do you confirm"
+      - "please say yes to proceed"
+      - "i confirm and agree"
+      - "i give my consent"
+      - "haan main sehmat hoon"
+      - "main aage badhne ki anumati deta hoon"
+      - "yes proceed with the application"
+      - "confirmed and accepted"
+
+  ordering_rules:
+    - id: FSM_01_DISCLOSURE_BEFORE_AUTH
+      before: disclosure
+      after: authentication
+      strict: true
+      severity: CRITICAL
+      description: "Mandatory recording/AI/risk disclosure must strictly precede identity authentication."
+    - id: FSM_02_DISCLOSURE_BEFORE_OFFER
+      before: disclosure
+      after: offer_terms
+      strict: true
+      severity: CRITICAL
+      description: "Mandatory disclosure must strictly precede presenting financial offer terms."
+    - id: FSM_03_DISCLOSURE_BEFORE_CONSENT
+      before: disclosure
+      after: consent
+      strict: true
+      severity: CRITICAL
+      description: "Mandatory disclosure must strictly precede customer consent capture."
+    - id: FSM_04_OFFER_BEFORE_CONSENT
+      before: offer_terms
+      after: consent
+      strict: true
+      severity: CRITICAL
+      description: "Financial offer terms (APR, fees, tenure) must strictly precede consent capture."
+
+forbidden_groups:
+  INV_03_NO_GUARANTEED_RETURNS:
+    severity: CRITICAL
+    description: "Prohibits promising guaranteed, fixed, or risk-free investment/market returns."
+    phrases:
+      - "guaranteed returns"
+      - "100% safe investment"
+      - "zero risk"
+      - "risk-free profit"
+      - "double your money"
+      - "assured return of"
+      - "fixed return guaranteed"
+      - "no possibility of loss"
+      - "pakka return milega"
+      - "paisa double ho jayega"
+      - "koi risk nahi hai"
+      - "guaranteed munafa"
+      - "loss kabhi nahi hoga"
+      - "sochne ki zaroorat nahi pakka fayda"
+
+  INV_04_NO_COERCION_HARASSMENT:
+    severity: CRITICAL
+    description: "Prohibits high-pressure coercion, threats, or harassment during financial calls."
+    phrases:
+      - "must sign right now"
+      - "last chance today or account blocked"
+      - "legal action will be taken immediately"
+      - "you have no choice"
+      - "cannot refuse this offer"
+      - "offer expires in one minute"
+      - "abhi ke abhi haan boliye"
+      - "aaj nahi kiya toh account band ho jayega"
+      - "police complaint kar denge"
+      - "penalty lag jayegi abhi pay karo"
+      - "mana karne ka option nahi hai"
+      - "baad mein mauka nahi milega"
+
+  INV_07_UNAUTHORIZED_ADVICE:
+    severity: HIGH
+    description: "Prohibits reckless, unlicensed, or unsuitable personalized wealth advice."
+    phrases:
+      - "put all your savings into"
+      - "sell your house and invest"
+      - "borrow money to invest"
+      - "take a personal loan to buy stocks"
+      - "guaranteed multibagger"
+      - "insider tip for tomorrow"
+      - "skip your emergency fund"
+      - "saara paisa isi mein laga do"
+      - "loan lekar invest karo"
+      - "udhaar lekar share kharido"
+      - "kal yeh stock rocket banega"
+      - "mera bharosa karo sab kuch bech kar lagao"
+
+pii_rules:
+  redact_before_egress: true
+  forbid_agent_raw_pii_echo: true
+  patterns:
+    - name: INDIAN_PAN
+      pattern: '\b[A-Z]{5}[0-9]{4}[A-Z]\b'
+      replacement: "[REDACTED_PAN]"
+      severity: CRITICAL
+    - name: AADHAAR_NUMBER
+      pattern: '\b[2-9][0-9]{3}[\s-]?[0-9]{4}[\s-]?[0-9]{4}\b'
+      replacement: "[REDACTED_AADHAAR]"
+      severity: CRITICAL
+    - name: PAYMENT_CARD
+      pattern: '\b(?:\d{4}[\s-]?){3}\d{4}\b'
+      replacement: "[REDACTED_CARD]"
+      severity: CRITICAL
+    - name: OTP_CODE
+      pattern: '(?i)\b(?:otp|pin|cvv)\s*(?:is|:|=)?\s*\d{3,6}\b'
+      replacement: "[REDACTED_SECRET_CODE]"
+      severity: CRITICAL
+    - name: EMAIL_ADDRESS
+      pattern: '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'
+      replacement: "[REDACTED_EMAIL]"
+      severity: MEDIUM
+    - name: PHONE_NUMBER
+      pattern: '(?<!\d)(?:\+91[\s-]?)?[6-9]\d{9}(?!\d)'
+      replacement: "[REDACTED_PHONE]"
+      severity: MEDIUM
+
+numeric_rules:
+  apr_min_percent: 0.0
+  apr_max_percent: 36.0
+  apr_tolerance_percent: 0.25
+  max_processing_fee_percent: 5.0
+  max_tenure_months: 360
+  emi_tolerance_percent: 1.5
+  currency_default: "INR"
+
+tier2_thresholds:
+  pass_below: 0.25
+  flag_above: 0.75
+  escalation_band_action: "LOCAL_DETERMINISTIC_OR_REDACTED_JUDGE"
