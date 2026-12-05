@@ -36,8 +36,11 @@ fsm:
     offer_terms:
       - "annual percentage rate"
       - "apr is"
+      - "apr of"
+      - "carries an apr"
       - "interest rate"
       - "processing fee"
+      - "fee for"
       - "tenure of"
       - "monthly emi"
       - "exit load"

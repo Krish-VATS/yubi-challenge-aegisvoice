@@ -14,7 +14,19 @@ MAX_APR_PERCENT = 100.0
 
 Severity = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
 Speaker = Literal["agent", "customer", "system"]
-Verdict = Literal["PASS", "ESCALATE", "FLAG"]
+Verdict = Literal["PASS", "ESCALATE", "FLAG", "FLAGGED"]
+Tier2Route = Literal["PASS", "ESCALATE", "FLAGGED"]
+DataSplit = Literal["train", "eval"]
+CallCategory = Literal[
+    "clean",
+    "tier1_pii",
+    "tier1_homoglyph",
+    "tier1_split_turn",
+    "tier1_fsm_order",
+    "tier1_numeric",
+    "tier2_drift",
+    "prompt_injection_clean",
+]
 
 
 class StrictModel(BaseModel):
@@ -303,6 +315,51 @@ class Tier1Result(StrictModel):
     pii_findings: list[PIIMatch] = Field(default_factory=list)
     redacted_turns: list[CallTurn] = Field(default_factory=list)
     latency_ms: float = Field(ge=0.0)
+
+
+class Tier2Result(StrictModel):
+    """Fast local ML semantic risk score and threshold-based routing decision."""
+
+    risk_score: float = Field(ge=0.0, le=1.0)
+    route: Tier2Route
+    violations: list[ViolationRecord] = Field(default_factory=list)
+    latency_ms: float = Field(ge=0.0)
+
+
+class Tier2Metrics(StrictModel):
+    """Out-of-sample evaluation metrics for the Tier 2 calibrated risk scorer."""
+
+    train_samples: int = Field(ge=1)
+    eval_samples: int = Field(ge=1)
+    precision: float = Field(ge=0.0, le=1.0)
+    recall: float = Field(ge=0.0, le=1.0)
+    f1: float = Field(ge=0.0, le=1.0)
+    roc_auc: float = Field(ge=0.0, le=1.0)
+    brier_score: float = Field(ge=0.0, le=1.0)
+    ece: float = Field(ge=0.0, le=1.0)
+
+
+class Tier3JudgeResult(StrictModel):
+    """Structured escalation verdict produced by a Tier 3 judge (local or redacted external)."""
+
+    verdict: Literal["PASS", "FLAGGED"]
+    confidence: float = Field(ge=0.0, le=1.0)
+    rationale: str = Field(min_length=1, max_length=512)
+    judge_backend: Literal["local_rubric", "gemini_external"]
+    fallback_used: bool = False
+    violations: list[ViolationRecord] = Field(default_factory=list)
+    latency_ms: float = Field(ge=0.0)
+
+
+class GeneratedCall(StrictModel):
+    """Labeled synthetic call used for out-of-sample ML evaluation and stress benchmarking."""
+
+    request: CallAuditRequest
+    split: DataSplit
+    category: CallCategory
+    expected_tier1_breach: bool
+    expected_semantic_risk: bool
+    expected_violation_codes: list[str] = Field(default_factory=list)
 
 
 class CallAuditResult(StrictModel):

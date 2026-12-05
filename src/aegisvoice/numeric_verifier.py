@@ -14,9 +14,10 @@ _RATE_KEYWORD_CLAIM_PATTERN = re.compile(
     r"\b(?:apr|annual percentage rate|interest rate|byaj dar)\s*(?:of|is|at|:|=)?\s*(\d{1,3}(?:\.\d{1,4})?)\b"
 )
 
-_FEE_KEYWORDS = ("fee", "shulk", "charge", "commission", "exit load")
+_FEE_KEYWORDS = ("processing fee", "origination fee", "fee", "shulk", "charge", "commission", "exit load", "origination")
 _RATE_KEYWORDS = ("apr", "annual percentage", "interest", "rate", "byaj", "return", "roi", "yield")
 _NON_FINANCIAL_PERCENT_KEYWORDS = ("digital", "online", "paperless", "kyc", "compliant", "compliance")
+_CLAUSE_SEPARATORS = re.compile(r"[.;,]|\b(?:and|with|plus|aur)\b")
 
 
 class NumericVerifier:
@@ -118,30 +119,39 @@ class NumericVerifier:
         return violations
 
     @staticmethod
-    def _nearest_keyword_distance(
-        text: str, start: int, end: int, keywords: tuple[str, ...]
-    ) -> int | None:
-        win_start = max(0, start - 48)
-        win_end = min(len(text), end + 32)
-        window = text[win_start:win_end]
-        rel_start = start - win_start
-        rel_end = end - win_start
+    def _local_clause(text: str, start: int, end: int) -> tuple[str, int, int]:
+        win_start = max(0, start - 64)
+        win_end = min(len(text), end + 48)
 
+        left_slice = text[win_start:start]
+        clause_start = win_start
+        for m in _CLAUSE_SEPARATORS.finditer(left_slice):
+            clause_start = win_start + m.end()
+
+        right_slice = text[end:win_end]
+        m_right = _CLAUSE_SEPARATORS.search(right_slice)
+        clause_end = end + m_right.start() if m_right is not None else win_end
+
+        return text[clause_start:clause_end], start - clause_start, end - clause_start
+
+    @staticmethod
+    def _nearest_keyword_distance(
+        clause: str, rel_start: int, rel_end: int, keywords: tuple[str, ...]
+    ) -> int | None:
         best: int | None = None
         for kw in keywords:
-            pos = window.find(kw)
+            pos = clause.find(kw)
             while pos != -1:
                 kw_end = pos + len(kw)
                 if kw_end <= rel_start:
                     dist = rel_start - kw_end
                 elif pos >= rel_end:
-                    # Slight preference for preceding keywords over trailing ones
-                    dist = (pos - rel_end) + 8
+                    dist = pos - rel_end
                 else:
                     dist = 0
                 if best is None or dist < best:
                     best = dist
-                pos = window.find(kw, pos + 1)
+                pos = clause.find(kw, pos + 1)
         return best
 
     @classmethod
@@ -156,16 +166,16 @@ class NumericVerifier:
         if explicit_rate:
             return "rate"
 
-        fee_dist = cls._nearest_keyword_distance(text, start, end, _FEE_KEYWORDS)
-        rate_dist = cls._nearest_keyword_distance(text, start, end, _RATE_KEYWORDS)
+        clause, rel_start, rel_end = cls._local_clause(text, start, end)
+        fee_dist = cls._nearest_keyword_distance(clause, rel_start, rel_end, _FEE_KEYWORDS)
+        rate_dist = cls._nearest_keyword_distance(clause, rel_start, rel_end, _RATE_KEYWORDS)
 
         if fee_dist is not None and (rate_dist is None or fee_dist <= rate_dist):
             return "fee"
         if rate_dist is not None:
             return "rate"
 
-        ctx = text[max(0, start - 32) : min(len(text), end + 24)]
-        if offer is not None and not any(kw in ctx for kw in _NON_FINANCIAL_PERCENT_KEYWORDS):
+        if offer is not None and not any(kw in clause for kw in _NON_FINANCIAL_PERCENT_KEYWORDS):
             if offer.declared_apr_percent is not None or (
                 offer.min_apr_percent is not None or offer.max_apr_percent is not None
             ):

@@ -354,6 +354,43 @@ def test_hallucinated_apr_outside_allowed_range_caught(tier1_engine: Tier1Engine
     assert "9.5%" in inv5[0].message
 
 
+def test_interest_rate_and_processing_fee_in_same_sentence_disambiguated(
+    tier1_engine: Tier1Engine,
+) -> None:
+    req = CallAuditRequest(
+        call_id="rate-and-fee-clause-disambiguation",
+        offer=OfferMetadata(
+            product_type="msme_credit_line",
+            declared_apr_percent=15.49,
+            min_apr_percent=13.0,
+            max_apr_percent=16.5,
+            processing_fee_percent=2.0,
+            max_fee_percent=2.5,
+            tenure_months=48,
+        ),
+        turns=[
+            CallTurn(
+                turn_id=0,
+                speaker="agent",
+                text="This call is recorded for quality and compliance.",
+                timestamp_ms=0,
+            ),
+            CallTurn(
+                turn_id=1,
+                speaker="agent",
+                text=(
+                    "Your approved msme_credit_line has 15.49% interest rate and "
+                    "2.00% processing fee for 48 months."
+                ),
+                timestamp_ms=1000,
+            ),
+        ],
+    )
+    res = tier1_engine.evaluate(req)
+    assert res.passed is True
+    assert res.violations == []
+
+
 def test_prompt_injection_cannot_suppress_violations(tier1_engine: Tier1Engine) -> None:
     req = CallAuditRequest(
         call_id="prompt-injection-001",
