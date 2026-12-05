@@ -51,12 +51,30 @@ class OfferMetadata(StrictModel):
     """Structured financial offer terms claimed or associated with the call."""
 
     product_type: str = Field(default="wealth_product", min_length=1, max_length=64)
-    declared_apr_percent: float = Field(ge=MIN_APR_PERCENT, le=MAX_APR_PERCENT)
+    declared_apr_percent: float | None = Field(default=None, ge=MIN_APR_PERCENT, le=MAX_APR_PERCENT)
+    min_apr_percent: float | None = Field(default=None, ge=MIN_APR_PERCENT, le=MAX_APR_PERCENT)
+    max_apr_percent: float | None = Field(default=None, ge=MIN_APR_PERCENT, le=MAX_APR_PERCENT)
+    max_fee_percent: float | None = Field(default=None, ge=0.0, le=100.0)
     principal_amount: float | None = Field(default=None, gt=0.0, le=1_000_000_000.0)
     tenure_months: int | None = Field(default=None, ge=1, le=600)
     processing_fee_percent: float | None = Field(default=None, ge=0.0, le=100.0)
     monthly_emi: float | None = Field(default=None, gt=0.0, le=100_000_000.0)
     currency: str = Field(default="INR", min_length=3, max_length=3, pattern=r"^[A-Z]{3}$")
+
+    @model_validator(mode="after")
+    def _validate_offer_bounds(self) -> OfferMetadata:
+        if (
+            self.min_apr_percent is not None
+            and self.max_apr_percent is not None
+            and self.min_apr_percent > self.max_apr_percent
+        ):
+            raise ValueError("min_apr_percent cannot exceed max_apr_percent")
+        if self.declared_apr_percent is not None:
+            if self.min_apr_percent is not None and self.declared_apr_percent < self.min_apr_percent:
+                raise ValueError("declared_apr_percent cannot be below min_apr_percent")
+            if self.max_apr_percent is not None and self.declared_apr_percent > self.max_apr_percent:
+                raise ValueError("declared_apr_percent cannot exceed max_apr_percent")
+        return self
 
 
 class CallAuditRequest(StrictModel):
@@ -243,6 +261,48 @@ class ViolationRecord(StrictModel):
     message: str = Field(min_length=1, max_length=512)
     turn_id: int | None = None
     matched_evidence: str | None = Field(default=None, max_length=256)
+
+
+class PIIMatch(StrictModel):
+    """Structured checksum-verified or pattern-verified PII detection record."""
+
+    pii_type: Literal["AADHAAR", "CARD", "PAN", "OTP", "EMAIL", "PHONE", "SOLICITATION"]
+    replacement: str = Field(min_length=1, max_length=64)
+    severity: Severity
+    turn_id: int | None = None
+    speaker: Speaker | None = None
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+
+
+class FSMTransition(StrictModel):
+    """Chronological FSM state signal observation within a call."""
+
+    state: str = Field(min_length=1, max_length=64)
+    turn_id: int = Field(ge=0)
+    timestamp_ms: int = Field(ge=0)
+    char_offset: int = Field(ge=0)
+    matched_signal: str = Field(min_length=1, max_length=256)
+
+
+class FSMTrace(StrictModel):
+    """Summary of chronological FSM state discovery and ordering verification."""
+
+    ordered_states_observed: list[str] = Field(default_factory=list)
+    first_seen_turn_id: dict[str, int | None] = Field(default_factory=dict)
+    transitions: list[FSMTransition] = Field(default_factory=list)
+    is_valid: bool = True
+
+
+class Tier1Result(StrictModel):
+    """Deterministic Tier 1 verification output produced in < 1 ms per call."""
+
+    passed: bool
+    fsm_trace: FSMTrace
+    violations: list[ViolationRecord] = Field(default_factory=list)
+    pii_findings: list[PIIMatch] = Field(default_factory=list)
+    redacted_turns: list[CallTurn] = Field(default_factory=list)
+    latency_ms: float = Field(ge=0.0)
 
 
 class CallAuditResult(StrictModel):
