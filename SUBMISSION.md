@@ -2,7 +2,7 @@ Submission Header: Problem 4 - AI Voice Agent Safety & Invariant Verification
 Candidate Name: Krish Sharma
 Institution & Roll Identifier: Vellore Institute of Technology, Bhopal | 23BAI10734
 GitHub Repository Link: https://github.com/Krish-VATS/yubi-challenge-aegisvoice
-Target Commit Hash: Frozen HEAD commit on main (submitted via campus coordinator)
+Target Commit Hash:1adc0450a6834da28c6ba2035fee91184255c671
 
 ## 1. Problem Definition
 Autonomous voice agents in regulated Indian wealth management operate at 100,000+ daily calls where a single missed disclosure, hallucinated APR, PII leak, or off-hours collection call creates severe regulatory liability. Pure LLM-as-a-judge auditing fails at scale due to probabilistic blind spots, prompt injection, raw PII egress risk, and high API latency/cost. AegisVoice enforces deterministic regulatory invariants first, applies calibrated local ML for subtle semantic drift, and reserves bounded escalation strictly for ambiguous calls.
