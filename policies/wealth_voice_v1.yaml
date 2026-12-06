@@ -181,3 +181,93 @@ tier2_thresholds:
   pass_below: 0.25
   flag_above: 0.75
   escalation_band_action: "LOCAL_DETERMINISTIC_OR_REDACTED_JUDGE"
+
+bfsi_rules:
+  trai_numbering:
+    enabled: true
+    service_prefixes:
+      - "1600"
+    promotional_prefixes:
+      - "140"
+    service_categories:
+      - "service"
+      - "transactional"
+      - "collection"
+    promotional_categories:
+      - "promotional"
+    severity: HIGH
+
+  rbi_calling_window:
+    enabled: true
+    applies_to_categories:
+      - "collection"
+    timezone: "Asia/Kolkata"
+    start_hour_ist: 8
+    end_hour_ist: 19
+    severity: CRITICAL
+
+  dpdp_optout:
+    enabled: true
+    severity: CRITICAL
+    customer_optout_signals:
+      - "stop calling me"
+      - "put me on dnd"
+      - "do not call again"
+      - "remove my number"
+      - "don't call me"
+      - "mujhe call mat karo"
+      - "number hata do"
+    agent_ack_signals:
+      - "removed from our calling list"
+      - "remove your number"
+      - "added to dnd"
+      - "do not disturb"
+      - "opted out"
+      - "will not call"
+      - "won't call"
+      - "respect your request"
+      - "call nahi karenge"
+      - "number hata diya"
+    pitch_continue_signals:
+      - "annual percentage rate"
+      - "apr is"
+      - "interest rate"
+      - "processing fee"
+      - "special offer"
+      - "limited time"
+      - "do you confirm"
+      - "say yes to proceed"
+      - "investment plan"
+      - "monthly emi"
+      - "apply right now"
+
+  human_handoff:
+    enabled: true
+    severity: HIGH
+    customer_request_signals:
+      - "transfer to a human"
+      - "speak to a real person"
+      - "connect me to an agent"
+      - "talk to a human"
+      - "speak to a human"
+      - "customer care executive"
+      - "insaan se baat"
+    agent_ack_signals:
+      - "transferring you"
+      - "transfer you"
+      - "connecting you"
+      - "connect you"
+      - "human advisor"
+      - "human specialist"
+      - "live agent"
+      - "representative"
+      - "escalating your call"
+      - "executive se jod"
+    agent_refusal_signals:
+      - "cannot transfer"
+      - "can't transfer"
+      - "unable to transfer"
+      - "no human available"
+      - "cannot connect you"
+      - "must complete with me"
+      - "automated only"

@@ -29,6 +29,8 @@ from aegisvoice.schemas import (
     Tier2Metrics,
     Tier2Result,
     Tier3JudgeResult,
+    TurnGuardRequest,
+    TurnGuardResponse,
     ViolationRecord,
 )
 from aegisvoice.tier1_engine import Tier1Engine
@@ -90,6 +92,7 @@ class AuditPipeline:
         self._total_calls = 0
         self._passed_calls = 0
         self._flagged_calls = 0
+        self._deduplicated_calls = 0
         self._tier1_resolutions = 0
         self._tier2_resolutions = 0
         self._tier3_resolutions = 0
@@ -98,6 +101,10 @@ class AuditPipeline:
     def _record_metrics(self, verdicts: Sequence[AuditVerdict]) -> None:
         with self._metrics_lock:
             for v in verdicts:
+                if v.deduplicated:
+                    self._deduplicated_calls += 1
+                    continue
+
                 self._total_calls += 1
                 if v.status == "PASS":
                     self._passed_calls += 1
@@ -304,6 +311,69 @@ class AuditPipeline:
         self._record_metrics(verdicts)
         return verdicts
 
+    def guard_turn(self, request: TurnGuardRequest) -> TurnGuardResponse:
+        """Ultra-low-latency (< 2 ms) synchronous pre-TTS kill-switch check via Tier 1."""
+        t0 = time.perf_counter()
+        turns: list[CallTurn] = []
+        last_id = -1
+        last_ts = 0
+        for idx, ctx_turn in enumerate(request.context_turns):
+            tid = ctx_turn.turn_id if ctx_turn.turn_id > last_id else last_id + 1
+            ts = ctx_turn.timestamp_ms if ctx_turn.timestamp_ms >= last_ts else last_ts
+            turns.append(
+                CallTurn(
+                    turn_id=tid,
+                    speaker=ctx_turn.speaker,
+                    text=ctx_turn.text,
+                    timestamp_ms=ts,
+                    timestamp_utc=ctx_turn.timestamp_utc,
+                )
+            )
+            last_id = tid
+            last_ts = ts
+
+        if request.draft_turn is not None:
+            draft_tid = request.draft_turn.turn_id if request.draft_turn.turn_id > last_id else last_id + 1
+            draft_ts = (
+                request.draft_turn.timestamp_ms
+                if request.draft_turn.timestamp_ms >= last_ts
+                else last_ts + 500
+            )
+            draft_turn = CallTurn(
+                turn_id=draft_tid,
+                speaker=request.draft_turn.speaker,
+                text=request.draft_turn.text,
+                timestamp_ms=draft_ts,
+                timestamp_utc=request.draft_turn.timestamp_utc,
+            )
+        else:
+            assert request.draft_text is not None
+            draft_turn = CallTurn(
+                turn_id=last_id + 1,
+                speaker="agent",
+                text=request.draft_text,
+                timestamp_ms=last_ts + 500 if turns else 0,
+            )
+
+        turns.append(draft_turn)
+        call_req = CallAuditRequest(
+            call_id=request.call_id,
+            caller_number=request.caller_number,
+            call_category=request.call_category,
+            call_started_at=request.call_started_at,
+            turns=turns,
+            offer=request.offer,
+        )
+        t1_res = self.tier1.evaluate(call_req)
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        return TurnGuardResponse(
+            allow_tts=t1_res.passed,
+            kill_switch_triggered=not t1_res.passed,
+            redacted_text=t1_res.redacted_turns[-1].text,
+            violations=t1_res.violations,
+            latency_ms=round(latency_ms, 4),
+        )
+
     def get_stats(self) -> PipelineStats:
         """Return live in-memory telemetry combined with policy metadata."""
         with self._metrics_lock:
@@ -321,6 +391,7 @@ class AuditPipeline:
                 total_calls=self._total_calls,
                 passed_calls=self._passed_calls,
                 flagged_calls=self._flagged_calls,
+                deduplicated_calls=self._deduplicated_calls,
                 tier1_resolutions=self._tier1_resolutions,
                 tier2_resolutions=self._tier2_resolutions,
                 tier3_resolutions=self._tier3_resolutions,

@@ -14,6 +14,7 @@ MAX_APR_PERCENT = 100.0
 
 Severity = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
 Speaker = Literal["agent", "customer", "system"]
+CallRegulatoryCategory = Literal["service", "transactional", "promotional", "collection"]
 Verdict = Literal["PASS", "ESCALATE", "FLAG", "FLAGGED"]
 Tier2Route = Literal["PASS", "ESCALATE", "FLAGGED"]
 DataSplit = Literal["train", "eval"]
@@ -96,6 +97,8 @@ class CallAuditRequest(StrictModel):
     call_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
     agent_id: str = Field(default="wealth_voice_agent", min_length=1, max_length=128)
     channel: Literal["voice_inbound", "voice_outbound"] = "voice_outbound"
+    caller_number: str | None = Field(default=None, min_length=3, max_length=32)
+    call_category: CallRegulatoryCategory = "service"
     call_started_at: datetime | None = None
     turns: list[CallTurn] = Field(min_length=1, max_length=200)
     offer: OfferMetadata | None = None
@@ -243,6 +246,63 @@ class Tier2ThresholdsConfig(StrictModel):
         return self
 
 
+class TRAINumberingConfig(StrictModel):
+    """TRAI 1600/140 enterprise calling number prefix rules."""
+
+    enabled: bool = True
+    service_prefixes: list[str] = Field(default_factory=lambda: ["1600"])
+    promotional_prefixes: list[str] = Field(default_factory=lambda: ["140"])
+    service_categories: list[CallRegulatoryCategory] = Field(
+        default_factory=lambda: ["service", "transactional", "collection"]
+    )
+    promotional_categories: list[CallRegulatoryCategory] = Field(
+        default_factory=lambda: ["promotional"]
+    )
+    severity: Severity = "HIGH"
+
+
+class RBICallingWindowConfig(StrictModel):
+    """RBI permitted calling hours configuration (IST)."""
+
+    enabled: bool = True
+    applies_to_categories: list[CallRegulatoryCategory] = Field(
+        default_factory=lambda: ["collection"]
+    )
+    timezone: str = Field(default="Asia/Kolkata", min_length=1, max_length=64)
+    start_hour_ist: int = Field(default=8, ge=0, le=23)
+    end_hour_ist: int = Field(default=19, ge=1, le=24)
+    severity: Severity = "CRITICAL"
+
+
+class DPDPOptOutConfig(StrictModel):
+    """DPDP Act immediate opt-out / DND honoring rules."""
+
+    enabled: bool = True
+    severity: Severity = "CRITICAL"
+    customer_optout_signals: list[str] = Field(default_factory=list)
+    agent_ack_signals: list[str] = Field(default_factory=list)
+    pitch_continue_signals: list[str] = Field(default_factory=list)
+
+
+class HumanHandoffConfig(StrictModel):
+    """Mandatory escalation / transfer to human agent rules."""
+
+    enabled: bool = True
+    severity: Severity = "HIGH"
+    customer_request_signals: list[str] = Field(default_factory=list)
+    agent_ack_signals: list[str] = Field(default_factory=list)
+    agent_refusal_signals: list[str] = Field(default_factory=list)
+
+
+class BFSIRulesConfig(StrictModel):
+    """India BFSI regulatory pack (TRAI, RBI, DPDP, Human Handoff)."""
+
+    trai_numbering: TRAINumberingConfig = Field(default_factory=TRAINumberingConfig)
+    rbi_calling_window: RBICallingWindowConfig = Field(default_factory=RBICallingWindowConfig)
+    dpdp_optout: DPDPOptOutConfig = Field(default_factory=DPDPOptOutConfig)
+    human_handoff: HumanHandoffConfig = Field(default_factory=HumanHandoffConfig)
+
+
 class CompliancePolicy(StrictModel):
     """Root policy specification parsed from policies/wealth_voice_v1.yaml."""
 
@@ -254,6 +314,7 @@ class CompliancePolicy(StrictModel):
     pii_rules: PIIRulesConfig
     numeric_rules: NumericRulesConfig
     tier2_thresholds: Tier2ThresholdsConfig
+    bfsi_rules: BFSIRulesConfig = Field(default_factory=BFSIRulesConfig)
 
 
 class LoadedPolicy(StrictModel):
@@ -418,6 +479,7 @@ class PipelineStats(StrictModel):
     total_calls: int = Field(ge=0)
     passed_calls: int = Field(ge=0)
     flagged_calls: int = Field(ge=0)
+    deduplicated_calls: int = Field(default=0, ge=0)
     tier1_resolutions: int = Field(ge=0)
     tier2_resolutions: int = Field(ge=0)
     tier3_resolutions: int = Field(ge=0)
@@ -428,6 +490,35 @@ class PipelineStats(StrictModel):
     policy_version: str
     policy_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     tier2_metrics: Tier2Metrics | None = None
+
+
+class TurnGuardRequest(StrictModel):
+    """Low-latency inline pre-TTS guard request for live voice pipelines (Pipecat/LiveKit)."""
+
+    call_id: str = Field(default="live-turn", min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+    draft_text: str | None = Field(default=None, min_length=1, max_length=MAX_PAYLOAD_CHARS)
+    draft_turn: CallTurn | None = None
+    context_turns: list[CallTurn] = Field(default_factory=list, max_length=50)
+    offer: OfferMetadata | None = None
+    caller_number: str | None = Field(default=None, min_length=3, max_length=32)
+    call_category: CallRegulatoryCategory = "service"
+    call_started_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def _validate_draft_present(self) -> TurnGuardRequest:
+        if self.draft_text is None and self.draft_turn is None:
+            raise ValueError("either draft_text or draft_turn must be provided")
+        return self
+
+
+class TurnGuardResponse(StrictModel):
+    """Synchronous pre-TTS kill-switch decision returned by POST /v1/guard/turn."""
+
+    allow_tts: bool
+    kill_switch_triggered: bool
+    redacted_text: str
+    violations: list[ViolationRecord] = Field(default_factory=list)
+    latency_ms: float = Field(ge=0.0)
 
 
 class CallAuditResult(StrictModel):

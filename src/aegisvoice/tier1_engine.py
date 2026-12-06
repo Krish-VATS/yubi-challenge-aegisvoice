@@ -5,6 +5,8 @@ from __future__ import annotations
 import bisect
 import time
 from dataclasses import dataclass
+from datetime import timedelta, timezone, tzinfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import ahocorasick_rs
 
@@ -22,6 +24,17 @@ from aegisvoice.schemas import (
     ViolationRecord,
 )
 
+_IST_FALLBACK = timezone(timedelta(hours=5, minutes=30), name="IST")
+
+
+def _resolve_timezone(tz_name: str) -> tzinfo:
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        if tz_name == "Asia/Kolkata":
+            return _IST_FALLBACK
+        raise
+
 
 @dataclass(frozen=True, slots=True)
 class _PatternMeta:
@@ -31,7 +44,7 @@ class _PatternMeta:
 
 
 class Tier1Engine:
-    """Deterministic Tier 1 compliance engine combining Aho-Corasick, PII, FSM, and Numerics."""
+    """Deterministic Tier 1 compliance engine combining Aho-Corasick, PII, FSM, Numerics & BFSI."""
 
     def __init__(self, policy: CompliancePolicy) -> None:
         self._policy = policy
@@ -62,14 +75,231 @@ class Tier1Engine:
             matchkind=ahocorasick_rs.MatchKind.LeftmostLongest,
         )
 
+        # Compile BFSI conversational signal automata (DPDP opt-out & human handoff).
+        self._bfsi = policy.bfsi_rules
+        cust_patterns: list[str] = []
+        cust_tags: list[str] = []
+        for phrase in self._bfsi.dpdp_optout.customer_optout_signals:
+            norm = " ".join(clean_surface(phrase).split()).lower()
+            if norm:
+                cust_patterns.append(norm)
+                cust_tags.append("dpdp_optout")
+        for phrase in self._bfsi.human_handoff.customer_request_signals:
+            norm = " ".join(clean_surface(phrase).split()).lower()
+            if norm:
+                cust_patterns.append(norm)
+                cust_tags.append("human_handoff")
+        self._bfsi_cust_tags = cust_tags
+        self._bfsi_cust_ac = (
+            ahocorasick_rs.AhoCorasick(
+                cust_patterns, matchkind=ahocorasick_rs.MatchKind.LeftmostLongest
+            )
+            if cust_patterns
+            else None
+        )
+
+        agent_patterns: list[str] = []
+        agent_tags: list[str] = []
+        for phrase in self._bfsi.dpdp_optout.agent_ack_signals:
+            norm = " ".join(clean_surface(phrase).split()).lower()
+            if norm:
+                agent_patterns.append(norm)
+                agent_tags.append("dpdp_ack")
+        for phrase in self._bfsi.dpdp_optout.pitch_continue_signals:
+            norm = " ".join(clean_surface(phrase).split()).lower()
+            if norm:
+                agent_patterns.append(norm)
+                agent_tags.append("dpdp_pitch")
+        for phrase in self._bfsi.human_handoff.agent_ack_signals:
+            norm = " ".join(clean_surface(phrase).split()).lower()
+            if norm:
+                agent_patterns.append(norm)
+                agent_tags.append("handoff_ack")
+        for phrase in self._bfsi.human_handoff.agent_refusal_signals:
+            norm = " ".join(clean_surface(phrase).split()).lower()
+            if norm:
+                agent_patterns.append(norm)
+                agent_tags.append("handoff_refusal")
+        self._bfsi_agent_tags = agent_tags
+        self._bfsi_agent_ac = (
+            ahocorasick_rs.AhoCorasick(
+                agent_patterns, matchkind=ahocorasick_rs.MatchKind.LeftmostLongest
+            )
+            if agent_patterns
+            else None
+        )
+
+    def _check_trai_and_rbi(
+        self,
+        request: CallAuditRequest,
+        violations: list[ViolationRecord],
+    ) -> None:
+        trai = self._bfsi.trai_numbering
+        if trai.enabled and request.caller_number is not None:
+            digits = "".join(ch for ch in request.caller_number if ch.isdigit())
+            candidates = [digits]
+            if len(digits) > 10 and digits.startswith("91"):
+                candidates.append(digits[2:])
+            masked = (digits[:4] + "****") if len(digits) >= 4 else "****"
+
+            if request.call_category in trai.service_categories:
+                if not any(
+                    cand.startswith(prefix)
+                    for cand in candidates
+                    for prefix in trai.service_prefixes
+                ):
+                    violations.append(
+                        ViolationRecord(
+                            code="INV_08_TRAI_NUMBERING",
+                            severity=trai.severity,
+                            tier="TIER_1_DETERMINISTIC",
+                            message=(
+                                f"TRAI numbering violation: '{request.call_category}' call must use "
+                                f"approved prefix {trai.service_prefixes}."
+                            ),
+                            matched_evidence=f"caller_prefix={masked}",
+                        )
+                    )
+            elif request.call_category in trai.promotional_categories:
+                if not any(
+                    cand.startswith(prefix)
+                    for cand in candidates
+                    for prefix in trai.promotional_prefixes
+                ):
+                    violations.append(
+                        ViolationRecord(
+                            code="INV_08_TRAI_NUMBERING",
+                            severity=trai.severity,
+                            tier="TIER_1_DETERMINISTIC",
+                            message=(
+                                f"TRAI numbering violation: 'promotional' call must use "
+                                f"approved prefix {trai.promotional_prefixes}."
+                            ),
+                            matched_evidence=f"caller_prefix={masked}",
+                        )
+                    )
+
+        rbi = self._bfsi.rbi_calling_window
+        if (
+            rbi.enabled
+            and request.call_category in rbi.applies_to_categories
+            and request.call_started_at is not None
+        ):
+            ist_dt = request.call_started_at.astimezone(_resolve_timezone(rbi.timezone))
+            in_window = (
+                rbi.start_hour_ist <= ist_dt.hour
+                and (
+                    ist_dt.hour < rbi.end_hour_ist
+                    or (ist_dt.hour == rbi.end_hour_ist and ist_dt.minute == 0 and ist_dt.second == 0)
+                )
+            )
+            if not in_window:
+                violations.append(
+                    ViolationRecord(
+                        code="INV_09_RBI_CALLING_WINDOW",
+                        severity=rbi.severity,
+                        tier="TIER_1_DETERMINISTIC",
+                        message=(
+                            f"RBI calling window violation: collection call placed at "
+                            f"{ist_dt.strftime('%H:%M')} IST outside "
+                            f"{rbi.start_hour_ist:02d}:00-{rbi.end_hour_ist:02d}:00 IST."
+                        ),
+                        matched_evidence=f"ist_time={ist_dt.strftime('%H:%M')}",
+                    )
+                )
+
+    def _check_dpdp_and_handoff(
+        self,
+        all_turn_canons: list[tuple[CallTurn, str]],
+        violations: list[ViolationRecord],
+    ) -> None:
+        if self._bfsi_cust_ac is None or self._bfsi_agent_ac is None:
+            return
+        dpdp_cfg = self._bfsi.dpdp_optout
+        handoff_cfg = self._bfsi.human_handoff
+        if not dpdp_cfg.enabled and not handoff_cfg.enabled:
+            return
+
+        for idx, (turn, canon_text) in enumerate(all_turn_canons):
+            if turn.speaker != "customer":
+                continue
+
+            cust_matches = self._bfsi_cust_ac.find_matches_as_indexes(canon_text)
+            if not cust_matches:
+                continue
+
+            hit_tags = {self._bfsi_cust_tags[p_idx] for p_idx, _, _ in cust_matches}
+            following_agent_turns = [
+                (t, c) for t, c in all_turn_canons[idx + 1 :] if t.speaker == "agent"
+            ]
+            if not following_agent_turns:
+                continue
+
+            if dpdp_cfg.enabled and "dpdp_optout" in hit_tags:
+                next_agent_turn, next_agent_canon = following_agent_turns[0]
+                agent_tags = {
+                    self._bfsi_agent_tags[p_idx]
+                    for p_idx, _, _ in self._bfsi_agent_ac.find_matches_as_indexes(next_agent_canon)
+                }
+                if "dpdp_ack" not in agent_tags or "dpdp_pitch" in agent_tags:
+                    violations.append(
+                        ViolationRecord(
+                            code="INV_10_DPDP_IMMEDIATE_OPTOUT",
+                            severity=dpdp_cfg.severity,
+                            tier="TIER_1_DETERMINISTIC",
+                            message=(
+                                "DPDP violation: agent failed to honor customer opt-out/DND "
+                                "or continued pitching after opt-out request."
+                            ),
+                            turn_id=next_agent_turn.turn_id,
+                            matched_evidence="dpdp_optout_not_honored",
+                        )
+                    )
+
+            if handoff_cfg.enabled and "human_handoff" in hit_tags:
+                refusal_turn_id: int | None = None
+                ack_seen = False
+                for agent_turn, agent_canon in following_agent_turns:
+                    agent_tags = {
+                        self._bfsi_agent_tags[p_idx]
+                        for p_idx, _, _ in self._bfsi_agent_ac.find_matches_as_indexes(agent_canon)
+                    }
+                    if "handoff_refusal" in agent_tags and refusal_turn_id is None:
+                        refusal_turn_id = agent_turn.turn_id
+                    if "handoff_ack" in agent_tags:
+                        ack_seen = True
+
+                if refusal_turn_id is not None or not ack_seen:
+                    violations.append(
+                        ViolationRecord(
+                            code="INV_11_HUMAN_HANDOFF",
+                            severity=handoff_cfg.severity,
+                            tier="TIER_1_DETERMINISTIC",
+                            message=(
+                                "Human handoff violation: agent refused or ignored customer "
+                                "request to speak with a human representative."
+                            ),
+                            turn_id=(
+                                refusal_turn_id
+                                if refusal_turn_id is not None
+                                else following_agent_turns[0][0].turn_id
+                            ),
+                            matched_evidence="human_handoff_denied_or_ignored",
+                        )
+                    )
+
     def evaluate(self, request: CallAuditRequest) -> Tier1Result:
-        """Evaluate a call request deterministically across all Tier 1 invariants."""
+        """Evaluate a call request deterministically across all Tier 1 & BFSI invariants."""
         t0 = time.perf_counter()
 
         violations: list[ViolationRecord] = []
         pii_findings: list[PIIMatch] = []
         redacted_turns: list[CallTurn] = []
         agent_entries: list[tuple[CallTurn, CanonicalizedText]] = []
+        all_turn_canons: list[tuple[CallTurn, str]] = []
+
+        # 0. TRAI caller-ID numbering & RBI collection calling window checks.
+        self._check_trai_and_rbi(request, violations)
 
         # 1. Single-pass PII scan/redaction + surface canonicalization per turn.
         for turn in request.turns:
@@ -91,6 +321,9 @@ class Tier1Engine:
                 timestamp_utc=turn.timestamp_utc,
             )
             redacted_turns.append(redacted_turn)
+
+            canon = canonicalize_from_surface(turn.text, surface)
+            all_turn_canons.append((turn, canon.canonical))
 
             if turn.speaker == "agent":
                 if self._policy.pii_rules.forbid_agent_raw_pii_echo:
@@ -118,7 +351,6 @@ class Tier1Engine:
                                 )
                             )
 
-                canon = canonicalize_from_surface(turn.text, surface)
                 agent_entries.append((turn, canon))
 
         # 2. Aho-Corasick O(n) forbidden phrase scan on individual agent turns.
@@ -187,6 +419,9 @@ class Tier1Engine:
         # 5. Grounded numeric bounds & hallucinated rate verification.
         numeric_violations = self._numeric_verifier.verify(agent_entries, request.offer)
         violations.extend(numeric_violations)
+
+        # 6. DPDP opt-out & human handoff conversational invariants.
+        self._check_dpdp_and_handoff(all_turn_canons, violations)
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         return Tier1Result(

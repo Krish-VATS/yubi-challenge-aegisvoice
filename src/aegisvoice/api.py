@@ -12,10 +12,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
 from aegisvoice.config import Settings, get_settings
@@ -25,9 +26,15 @@ from aegisvoice.schemas import (
     BatchAuditRequest,
     BatchAuditResponse,
     CallAuditRequest,
+    CallRegulatoryCategory,
+    CallTurn,
     ChainVerificationResult,
+    OfferMetadata,
     PipelineStats,
     Severity,
+    Speaker,
+    TurnGuardRequest,
+    TurnGuardResponse,
 )
 
 MAX_HTTP_PAYLOAD_BYTES = 100 * 1024  # 100 KB strict request size cap for single-call routes
@@ -106,6 +113,89 @@ class PayloadSizeLimitMiddleware(BaseHTTPMiddleware):
                 )
 
         return await call_next(request)
+
+
+def _normalize_speaker(raw_role: Any) -> Speaker:
+    role = str(raw_role or "agent").strip().lower()
+    if role in ("assistant", "bot", "ai", "agent"):
+        return "agent"
+    if role in ("user", "caller", "customer", "human"):
+        return "customer"
+    if role == "system":
+        return "system"
+    return "agent"
+
+
+def _normalize_provider_webhook(payload: dict[str, Any]) -> CallAuditRequest:
+    """Normalize Vapi / Retell / Exotel style call-ended payloads into CallAuditRequest."""
+    raw_call_id = payload.get("call_id") or payload.get("call_sid") or payload.get("id")
+    if not raw_call_id:
+        raise HTTPException(status_code=422, detail="Webhook payload missing call_id / call_sid / id")
+
+    raw_turns = payload.get("turns") or payload.get("messages") or payload.get("transcript")
+    if not isinstance(raw_turns, list) or not raw_turns:
+        raise HTTPException(
+            status_code=422, detail="Webhook payload must include non-empty turns/messages/transcript"
+        )
+
+    turns: list[CallTurn] = []
+    last_ts = 0
+    for idx, item in enumerate(raw_turns):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=422, detail=f"Invalid turn entry at index {idx}")
+        text = item.get("text") or item.get("content") or item.get("message")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        raw_ts = item.get("timestamp_ms")
+        if isinstance(raw_ts, int) and raw_ts >= last_ts:
+            ts_ms = raw_ts
+        else:
+            ts_ms = last_ts + (1000 if turns else 0)
+        last_ts = ts_ms
+        turns.append(
+            CallTurn(
+                turn_id=len(turns),
+                speaker=_normalize_speaker(item.get("speaker") or item.get("role")),
+                text=text,
+                timestamp_ms=ts_ms,
+            )
+        )
+
+    if not turns:
+        raise HTTPException(status_code=422, detail="Webhook payload produced zero non-empty turns")
+
+    direction = str(payload.get("direction", "outbound")).strip().lower()
+    channel: Literal["voice_inbound", "voice_outbound"] = (
+        "voice_inbound" if direction in ("inbound", "voice_inbound") else "voice_outbound"
+    )
+    raw_category = str(payload.get("call_category", "service")).strip().lower()
+    valid_categories: tuple[CallRegulatoryCategory, ...] = (
+        "service",
+        "transactional",
+        "promotional",
+        "collection",
+    )
+    call_category: CallRegulatoryCategory = (
+        raw_category if raw_category in valid_categories else "service"  # type: ignore[assignment]
+    )
+
+    caller_number = payload.get("caller_number") or payload.get("from_number")
+    started_at = payload.get("call_started_at") or payload.get("started_at")
+    raw_offer = payload.get("offer")
+    try:
+        offer = OfferMetadata.model_validate(raw_offer) if raw_offer is not None else None
+        return CallAuditRequest(
+            call_id=str(raw_call_id),
+            agent_id=str(payload.get("agent_id") or payload.get("assistant_id") or "voice_provider_agent"),
+            channel=channel,
+            caller_number=str(caller_number) if caller_number is not None else None,
+            call_category=call_category,
+            call_started_at=started_at,
+            turns=turns,
+            offer=offer,
+        )
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
 
 def create_app(
@@ -195,6 +285,9 @@ def create_app(
             "# HELP aegisvoice_calls_flagged_total Calls flagged for compliance violations.",
             "# TYPE aegisvoice_calls_flagged_total counter",
             f"aegisvoice_calls_flagged_total {stats.flagged_calls}",
+            "# HELP aegisvoice_deduplicated_calls_total Duplicate idempotent replays skipped.",
+            "# TYPE aegisvoice_deduplicated_calls_total counter",
+            f"aegisvoice_deduplicated_calls_total {stats.deduplicated_calls}",
             "# HELP aegisvoice_tier_resolutions_total Calls resolved per verification tier.",
             "# TYPE aegisvoice_tier_resolutions_total counter",
             f'aegisvoice_tier_resolutions_total{{tier="tier1"}} {stats.tier1_resolutions}',
@@ -319,6 +412,47 @@ def create_app(
         pipe = await _ensure_pipeline(request.app)
         valid, checked, message = pipe.store.verify_chain_integrity()
         return ChainVerificationResult(valid=valid, checked_records=checked, message=message)
+
+    @app.post("/v1/guard/turn", response_model=TurnGuardResponse)
+    async def guard_turn(payload: TurnGuardRequest, request: Request) -> TurnGuardResponse:
+        pipe = await _ensure_pipeline(request.app)
+        res = pipe.guard_turn(payload)
+        _api_logger.info(
+            "turn_guarded",
+            extra={
+                "structured": {
+                    "event": "turn_guarded",
+                    "call_id": payload.call_id,
+                    "allow_tts": res.allow_tts,
+                    "kill_switch_triggered": res.kill_switch_triggered,
+                    "latency_ms": res.latency_ms,
+                }
+            },
+        )
+        return res
+
+    @app.post("/v1/webhooks/voice-provider", response_model=AuditVerdict)
+    async def voice_provider_webhook(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> AuditVerdict:
+        pipe = await _ensure_pipeline(request.app)
+        normalized_req = _normalize_provider_webhook(payload)
+        verdict = await pipe.audit_call(normalized_req, persist=True)
+        _api_logger.info(
+            "webhook_audited",
+            extra={
+                "structured": {
+                    "event": "webhook_audited",
+                    "provider": str(payload.get("provider", "generic")),
+                    "call_id": verdict.call_id,
+                    "status": verdict.status,
+                    "resolved_by_tier": verdict.resolved_by_tier,
+                    "deduplicated": verdict.deduplicated,
+                }
+            },
+        )
+        return verdict
 
     frontend_dist = Path("frontend/dist")
     if frontend_dist.is_dir():

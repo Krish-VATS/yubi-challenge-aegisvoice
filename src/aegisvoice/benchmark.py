@@ -6,6 +6,7 @@ import asyncio
 import concurrent.futures
 import ctypes
 import ctypes.wintypes
+import json
 import os
 import sys
 import tempfile
@@ -89,10 +90,17 @@ def _get_rss_memory_mb() -> float:
 
             counters = _ProcessMemoryCounters()
             counters.cb = ctypes.sizeof(counters)
-            handle = ctypes.windll.kernel32.GetCurrentProcess()
-            if ctypes.windll.kernel32.K32GetProcessMemoryInfo(
-                handle, ctypes.byref(counters), counters.cb
-            ):
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            kernel32.GetCurrentProcess.restype = ctypes.wintypes.HANDLE
+            psapi.GetProcessMemoryInfo.argtypes = [
+                ctypes.wintypes.HANDLE,
+                ctypes.POINTER(_ProcessMemoryCounters),
+                ctypes.wintypes.DWORD,
+            ]
+            psapi.GetProcessMemoryInfo.restype = ctypes.wintypes.BOOL
+            handle = kernel32.GetCurrentProcess()
+            if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
                 return float(counters.PeakWorkingSetSize) / (1024.0 * 1024.0)
             return 0.0
 
@@ -362,6 +370,7 @@ async def run_benchmark(
     persist_sample_count: int = 500,
     policy_path: Path | None = None,
     db_path: Path | None = None,
+    report_output_path: Path | None = Path("data/benchmark_report.json"),
 ) -> BenchmarkReport:
     """Simulate and audit `total_calls` end-to-end across Tier 1, Tier 2, Tier 3, and SQLite WAL."""
     _ = batch_size  # kept in signature for caller compatibility
@@ -476,7 +485,7 @@ async def run_benchmark(
         p95 = float(np.percentile(lat_arr, 95)) if len(lat_arr) else 0.0
         p99 = float(np.percentile(lat_arr, 99)) if len(lat_arr) else 0.0
 
-        return BenchmarkReport(
+        report = BenchmarkReport(
             total_calls=total_calls,
             total_turns=total_turns,
             elapsed_seconds=elapsed_seconds,
@@ -496,10 +505,40 @@ async def run_benchmark(
             chain_message=chain_message,
             peak_memory_mb=peak_worker_mb,
         )
+        if report_output_path is not None:
+            _export_benchmark_report_json(report, report_output_path)
+        return report
     finally:
         store.close()
         if temp_dir is not None:
             temp_dir.cleanup()
+
+
+def _export_benchmark_report_json(report: BenchmarkReport, output_path: Path) -> None:
+    """Export machine-readable benchmark telemetry JSON."""
+    payload = {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "total_calls": report.total_calls,
+        "total_turns": report.total_turns,
+        "elapsed_seconds": round(report.elapsed_seconds, 4),
+        "calls_per_sec": round(report.calls_per_sec, 2),
+        "turns_per_sec": round(report.turns_per_sec, 2),
+        "p50_latency_ms": round(report.p50_latency_ms, 4),
+        "p95_latency_ms": round(report.p95_latency_ms, 4),
+        "p99_latency_ms": round(report.p99_latency_ms, 4),
+        "passed_calls": report.passed_calls,
+        "flagged_calls": report.flagged_calls,
+        "tier1_resolutions": report.tier1_resolutions,
+        "tier2_resolutions": report.tier2_resolutions,
+        "tier3_resolutions": report.tier3_resolutions,
+        "tier2_metrics": report.tier2_metrics.model_dump(mode="json"),
+        "chain_valid": report.chain_valid,
+        "chain_records": report.chain_records,
+        "chain_message": report.chain_message,
+        "peak_memory_mb": round(report.peak_memory_mb, 2),
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 def print_benchmark_report(report: BenchmarkReport) -> None:
