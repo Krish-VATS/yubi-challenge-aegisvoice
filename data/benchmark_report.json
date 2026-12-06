@@ -1,0 +1,30 @@
+{
+  "generated_at_utc": "2026-12-06T04:10:52.893256+00:00",
+  "total_calls": 100000,
+  "total_turns": 660000,
+  "elapsed_seconds": 28.2933,
+  "calls_per_sec": 3534.41,
+  "turns_per_sec": 23327.1,
+  "p50_latency_ms": 1.1901,
+  "p95_latency_ms": 1.463,
+  "p99_latency_ms": 1.6295,
+  "passed_calls": 53120,
+  "flagged_calls": 46880,
+  "tier1_resolutions": 25000,
+  "tier2_resolutions": 70680,
+  "tier3_resolutions": 4320,
+  "tier2_metrics": {
+    "train_samples": 1200,
+    "eval_samples": 300,
+    "precision": 0.875,
+    "recall": 1.0,
+    "f1": 0.9333333333333333,
+    "roc_auc": 0.975145613801076,
+    "brier_score": 0.05257516570791057,
+    "ece": 0.057149437594963666
+  },
+  "chain_valid": true,
+  "chain_records": 500,
+  "chain_message": "Chain intact across 500 record(s).",
+  "peak_memory_mb": 262.32
+}
